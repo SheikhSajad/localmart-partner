@@ -57,11 +57,18 @@ function supaApi() {
     async user() { return (await sb.auth.getSession()).data.session?.user || null; },
     async signIn(email, password) { const {error} = await sb.auth.signInWithPassword({email, password}); if (error) throw error; },
     async signOut() { await sb.auth.signOut(); },
+    async signUp(email, password, meta) {
+      const {data, error} = await sb.auth.signUp({email, password, options: {data: meta}});
+      if (error) throw error;
+      if (data.session) await sb.from('profiles').update({full_name: meta.full_name, phone: meta.phone}).eq('id', data.user.id);
+      return !!data.session;
+    },
+    registerStore: d => q(sb.rpc('register_store', {p_name: d.name, p_locality: d.locality || '', p_address: d.address || '', p_phone: d.phone || ''})),
     async me() {
       const u = (await sb.auth.getUser()).data.user;
       const prof = await q(sb.from('profiles').select('role').eq('id', u.id).maybeSingle());
-      const mem = await q(sb.from('store_members').select('role, stores(*)').eq('user_id', u.id));
-      return {email: u.email, role: prof?.role || 'customer', stores: mem.map(m => m.stores).filter(Boolean)};
+      const mem = await q(sb.from('store_members').select('role, stores(*)').eq('user_id', u.id).in('role', ['owner', 'staff']));
+      return {email: u.email, role: prof?.role || 'customer', meta: u.user_metadata || {}, stores: mem.map(m => m.stores).filter(Boolean)};
     },
     allStores: () => q(sb.from('stores').select('*').order('created_at')),
     createStore: s => q(sb.from('stores').insert(s).select().single()),
@@ -98,6 +105,11 @@ function supaApi() {
     },
     addMember: (sid, email) => q(sb.rpc('admin_add_store_member', {p_store_id: sid, p_email: email})),
     members: () => q(sb.rpc('admin_store_members')),
+    riders: sid => q(sb.rpc('store_riders', {p_store_id: sid})),
+    addRider: (sid, email) => q(sb.rpc('store_add_rider', {p_store_id: sid, p_email: email})),
+    removeRider: (sid, uid) => q(sb.rpc('store_remove_rider', {p_store_id: sid, p_user_id: uid})),
+    assignRider: (oid, uid) => q(sb.rpc('assign_rider', {p_order_id: oid, p_rider_id: uid})),
+    settle: (sid, uid) => q(sb.rpc('settle_rider_cash', {p_store_id: sid, p_rider_id: uid})),
   };
 }
 
@@ -138,6 +150,13 @@ function demoApi() {
     mk(1, 34, 'out_for_delivery', [[0, 1], [5, 1], [14, 1]], 'Call before coming'), mk(5, 18, 'packed', [[13, 2], [10, 1]]),
     mk(0, 9, 'accepted', [[1, 2], [8, 1], [7, 1]]), mk(2, 2, 'placed', [[0, 2], [4, 1], [5, 1], [14, 1], [1, 1]], 'Please send fresh bread if available'),
   ].reverse();
+  const riders = [{user_id: 'r1', email: 'bilal.delivery@gmail.com', full_name: 'Bilal Ahmad', phone: '9906011111'},
+    {user_id: 'r2', email: 'faisal.kreeri@gmail.com', full_name: 'Faisal Mir', phone: '9906022222'}];
+  orders.forEach(o => {
+    if (o.status === 'delivered') { o.rider_id = 'r1'; o.cash_collected = o.grand_total; o.cash_settled = !isToday(o.created_at); o.delivered_at = o.created_at; }
+    if (o.status === 'out_for_delivery') o.rider_id = 'r1';
+    if (o.status === 'packed') o.rider_id = 'r2';
+  });
   let listener = null;
   const wait = (ms = 220) => new Promise(r => setTimeout(r, ms));
   const findOrder = oid => { const o = orders.find(x => x.id === oid); if (!o) throw new Error('Order not found'); return o; };
@@ -147,6 +166,8 @@ function demoApi() {
     async user() { try { return sessionStorage.getItem('lm_demo') ? {email: 'needs@sbnapps.com'} : null; } catch (_) { return null; } },
     async signIn(email) { await wait(400); try { sessionStorage.setItem('lm_demo', email || '1'); } catch (_) {} },
     async signOut() { try { sessionStorage.removeItem('lm_demo'); } catch (_) {} },
+    async signUp() { try { sessionStorage.setItem('lm_demo', '1'); } catch (_) {} return true; },
+    async registerStore(d) { await wait(400); const n = {...S1, id: id(), name: d.name, locality: d.locality, phone: d.phone, is_active: false, is_open: false}; stores.push(n); return n.id; },
     async me() { return {email: 'needs@sbnapps.com', role: 'admin', stores: [S1]}; },
     async allStores() { return stores.map(s => ({...s})); },
     async createStore(s) { const n = {id: id(), is_open: false, is_active: false, min_order: 0, delivery_fee: 0, delivery_eta_minutes: 30, commission_percent: 0, ...s}; stores.push(n); return n; },
@@ -159,7 +180,7 @@ function demoApi() {
     async upload(_, file) { return await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(file); }); },
     async orders(sid) { return orders.filter(o => !sid || o.store_id === sid).map(o => structuredClone(o)); },
     async order(oid) { return structuredClone(findOrder(oid)); },
-    async setStatus(oid, s) { await wait(); const o = findOrder(oid); o.status = s; o.order_events.push({status: s, created_at: new Date().toISOString()}); push(o); },
+    async setStatus(oid, s) { await wait(); const o = findOrder(oid); o.status = s; if (s === 'delivered') { o.delivered_at = new Date().toISOString(); o.cash_collected = o.grand_total; } o.order_events.push({status: s, created_at: new Date().toISOString()}); push(o); },
     async cancel(oid, reason) { await wait(); const o = findOrder(oid); o.status = 'cancelled'; o.cancel_reason = reason; o.order_events.push({status: 'cancelled', created_at: new Date().toISOString()}); push(o); },
     subscribe(sid, cb) {
       listener = cb;
@@ -168,6 +189,11 @@ function demoApi() {
     },
     async addMember(sid, email) { await wait(); if (!/@/.test(email)) throw new Error('Enter a valid email'); },
     async members() { return [{store_id: 's1', email: 'needs@sbnapps.com', role: 'owner'}]; },
+    async riders() { return riders.map(r => ({...r})); },
+    async addRider(sid, email) { await wait(); if (!/@/.test(email)) throw new Error('Enter a valid email'); riders.push({user_id: id(), email, full_name: email.split('@')[0], phone: null}); },
+    async removeRider(sid, uid) { const i = riders.findIndex(r => r.user_id === uid); if (i >= 0) riders.splice(i, 1); },
+    async assignRider(oid, uid) { await wait(); const o = findOrder(oid); o.rider_id = uid; push(o); },
+    async settle(sid, uid) { await wait(); let t = 0; orders.forEach(o => { if (o.rider_id === uid && o.status === 'delivered' && !o.cash_settled) { o.cash_settled = true; t += Number(o.cash_collected ?? o.grand_total); } }); return t; },
   };
 }
 
@@ -175,7 +201,7 @@ const api = DEMO ? demoApi() : supaApi();
 
 /* ---------------- state ---------------- */
 const S = {me: null, store: null, page: 'orders', orders: [], products: [], cats: [], tab: 'new', q: '', cat: '', avail: '',
-  overlay: null, freshIds: new Set(), unsub: null, adminStores: [], members: [], adminOrders: []};
+  overlay: null, freshIds: new Set(), unsub: null, adminStores: [], members: [], adminOrders: [], riders: []};
 
 function toast(msg, kind = '', onClick) {
   const t = document.createElement('div'); t.className = 'toast ' + kind; t.innerHTML = msg;
@@ -199,12 +225,15 @@ async function boot() {
     const u = await api.user();
     if (!u) return renderLogin();
     S.me = await api.me();
-    if (!S.me.stores.length && S.me.role !== 'admin') return renderNoStore();
+    if (!S.me.stores.length && S.me.role !== 'admin') {
+      if (S.me.meta?.shop_name && !api.demo) { await api.registerStore({name: S.me.meta.shop_name, locality: S.me.meta.locality, phone: S.me.meta.phone}); S.me = await api.me(); }
+      if (!S.me.stores.length) return renderNoStore();
+    }
     S.cats = await api.categories();
     if (S.me.stores[0]) await openStore(S.me.stores[0]);
     else { S.page = 'admin'; }
     const want = location.hash.slice(1);
-    if (['orders', 'products', 'store', 'admin'].includes(want) && (want !== 'admin' || S.me.role === 'admin') && (S.store || want === 'admin')) S.page = want;
+    if (['orders', 'products', 'riders', 'store', 'admin'].includes(want) && (want !== 'admin' || S.me.role === 'admin') && (S.store || want === 'admin')) S.page = want;
     await loadPage(); render();
   } catch (e) { $('#root').innerHTML = `<div class="boot"><div style="text-align:center;max-width:420px"><b>Could not load the panel</b><p class="muted">${esc(errMsg(e))}</p><button class="btn" onclick="location.reload()">Try again</button></div></div>`; }
 }
@@ -212,6 +241,7 @@ async function openStore(store) {
   S.store = store;
   S.unsub && S.unsub();
   S.orders = await api.orders(store.id);
+  S.riders = await api.riders(store.id).catch(() => []);
   S.unsub = api.subscribe(store.id, onOrderEvent);
   setTitle();
 }
@@ -230,41 +260,67 @@ async function onOrderEvent(type, row) {
   renderNavCounts();
 }
 
+let AUTH_MODE = location.hash === '#register' ? 'register' : 'login';
 function renderLogin() {
+  const reg = AUTH_MODE === 'register';
   $('#root').innerHTML = `<div class="login">
     <div class="art"><div class="brand"><span class="lg">${ic('store', 22)}</span><span>Local<em>Mart</em> Partner</span></div>
-      <div><h1>Run your store's home delivery from one screen</h1><p>See new orders the moment they come in, keep prices and stock right, and get customers their groceries fast.</p>
-      <div class="pts"><div class="pt">${ic('bell')} Live orders with a sound alert</div><div class="pt">${ic('box')} Products, prices, stock and photos</div><div class="pt">${ic('bike')} Accept → packed → out for delivery → delivered</div></div></div>
+      <div><h1>${reg ? 'Bring your shop online — free to start' : "Run your store's home delivery from one screen"}</h1><p>${reg ? 'Customers in your area order from your shop on the LocalMart app. You pack, your delivery boy delivers, you get paid in cash.' : 'See new orders the moment they come in, keep prices and stock right, and get customers their groceries fast.'}</p>
+      <div class="pts"><div class="pt">${ic('bell')} Live orders with a sound alert</div><div class="pt">${ic('box')} Products, prices, stock and photos</div><div class="pt">${ic('bike')} Your own delivery boys, cash tracked</div></div></div>
       <div style="opacity:.85;font-size:13px;position:relative;z-index:1">mart.sbnapps.com</div></div>
     <div class="form"><form class="box" id="lf">
       <div class="brand"><span class="lg">${ic('store', 22)}</span><span>Local<em>Mart</em></span></div>
-      <h2>Partner login</h2><p class="muted" style="margin:0 0 20px">Use the email and password LocalMart gave you.</p>
-      ${DEMO ? `<div class="demo-note"><b>Demo mode.</b> Sample data for Needs Store — any email and password work.</div>` : ''}
-      <label class="f"><span>Email</span><input class="in" id="em" type="email" autocomplete="username" required value="${DEMO ? 'needs@sbnapps.com' : ''}"></label>
-      <label class="f"><span>Password</span><input class="in" id="pw" type="password" autocomplete="current-password" required value="${DEMO ? 'demo1234' : ''}"></label>
-      <button class="btn block" id="lb">Log in</button>
-      <p class="muted" style="font-size:13px;margin-top:14px">Forgot your password? Message LocalMart support on WhatsApp.</p>
+      <div class="tabs" style="margin:18px 0 6px"><button type="button" class="tab ${reg ? '' : 'on'}" data-am="login">Log in</button><button type="button" class="tab ${reg ? 'on' : ''}" data-am="register">Register your store</button></div>
+      <p class="muted" style="margin:8px 0 18px">${reg ? 'Takes 2 minutes. Your shop goes live after LocalMart checks it.' : 'Use your store email and password.'}</p>
+      ${DEMO ? `<div class="demo-note"><b>Demo mode.</b> Sample data for Needs Store — any details work.</div>` : ''}
+      ${reg ? `<div class="row2"><label class="f"><span>Your name</span><input class="in" name="owner" required autocomplete="name"></label>
+        <label class="f"><span>Mobile number</span><input class="in" name="phone" required inputmode="tel" pattern="[0-9+ ]{10,14}" autocomplete="tel"></label></div>
+        <label class="f"><span>Shop name</span><input class="in" name="shop" required placeholder="e.g. Needs Store"></label>
+        <label class="f"><span>Area / village</span><input class="in" name="locality" required placeholder="e.g. Kreeri"></label>` : ''}
+      <label class="f"><span>Email</span><input class="in" id="em" name="email" type="email" autocomplete="username" required value="${DEMO && !reg ? 'needs@sbnapps.com' : ''}"></label>
+      <label class="f"><span>Password</span><input class="in" id="pw" name="password" type="password" minlength="6" autocomplete="${reg ? 'new-password' : 'current-password'}" required value="${DEMO && !reg ? 'demo1234' : ''}"></label>
+      <button class="btn block" id="lb">${reg ? 'Register my store' : 'Log in'}</button>
+      <p class="muted" style="font-size:13px;margin-top:14px">${reg ? 'Delivery boy? Use <a href="rider/">mart.sbnapps.com/rider</a> instead.' : 'Forgot your password? Message LocalMart support on WhatsApp.'}</p>
       <div class="by">A product by <b>SBN<i>Apps</i></b> · sbnapps.com</div>
     </form></div></div>`;
+  document.querySelectorAll('[data-am]').forEach(b => b.onclick = () => { AUTH_MODE = b.dataset.am; history.replaceState(null, '', AUTH_MODE === 'register' ? '#register' : '#'); renderLogin(); });
   $('#lf').onsubmit = async e => {
-    e.preventDefault(); const b = $('#lb'); b.disabled = true; b.textContent = 'Logging in…';
-    try { await api.signIn($('#em').value.trim(), $('#pw').value); ding(); await boot(); }
-    catch (er) { toast(esc(errMsg(er) === 'Invalid login credentials' ? 'Wrong email or password' : errMsg(er)), 'err'); b.disabled = false; b.textContent = 'Log in'; }
+    e.preventDefault(); const d = new FormData(e.target), b = $('#lb'); b.disabled = true; b.textContent = reg ? 'Registering…' : 'Logging in…';
+    try {
+      if (reg) {
+        const meta = {full_name: d.get('owner').trim(), phone: d.get('phone').trim(), shop_name: d.get('shop').trim(), locality: d.get('locality').trim()};
+        const live = await api.signUp(d.get('email').trim(), d.get('password'), meta);
+        if (!live) { toast('Account created. Open the confirmation email we sent, then log in here.'); AUTH_MODE = 'login'; return renderLogin(); }
+        await api.registerStore({name: meta.shop_name, locality: meta.locality, phone: meta.phone});
+        toast('Store registered! Add your products while LocalMart reviews it.');
+      } else await api.signIn(d.get('email').trim(), d.get('password'));
+      ding(); history.replaceState(null, '', '#'); await boot();
+    } catch (er) { toast(esc(errMsg(er) === 'Invalid login credentials' ? 'Wrong email or password' : errMsg(er)), 'err'); b.disabled = false; b.textContent = reg ? 'Register my store' : 'Log in'; }
   };
 }
 function renderNoStore() {
-  $('#root').innerHTML = `<div class="boot"><div style="text-align:center;max-width:420px;padding:20px"><b style="font-size:18px">No store linked to ${esc(S.me.email)}</b>
-    <p class="muted">Ask LocalMart to link your login to your store, then refresh this page.</p><button class="btn ghost" id="so">Log out</button></div></div>`;
+  $('#root').innerHTML = `<div class="boot"><form class="card" id="nsr" style="width:min(420px,92vw);padding:22px">
+    <div class="brand"><span class="lg">${ic('store', 22)}</span><span>Local<em>Mart</em></span></div>
+    <h2 style="margin:16px 0 4px;font-size:22px">Register your store</h2><p class="muted" style="margin:0 0 16px">Logged in as ${esc(S.me.email)}. Tell us about your shop.</p>
+    <label class="f"><span>Shop name</span><input class="in" name="shop" required></label>
+    <label class="f"><span>Area / village</span><input class="in" name="locality" required></label>
+    <label class="f"><span>Shop phone</span><input class="in" name="phone" inputmode="tel" required></label>
+    <button class="btn block">Register my store</button>
+    <button type="button" class="btn ghost block mt" id="so">Log out</button></form></div>`;
   $('#so').onclick = async () => { await api.signOut(); location.reload(); };
+  $('#nsr').onsubmit = async e => { e.preventDefault(); const d = new FormData(e.target);
+    try { await api.registerStore({name: d.get('shop').trim(), locality: d.get('locality').trim(), phone: d.get('phone').trim()}); toast('Store registered!'); await boot(); }
+    catch (er) { toast(esc(errMsg(er)), 'err'); } };
 }
 
 /* ---------------- shell ---------------- */
-const NAV = [['orders', 'Orders', 'orders'], ['products', 'Products', 'box'], ['store', 'Store settings', 'store'], ['admin', 'Admin', 'shield']];
+const NAV = [['orders', 'Orders', 'orders'], ['products', 'Products', 'box'], ['riders', 'Delivery boys', 'bike'], ['store', 'Store settings', 'store'], ['admin', 'Admin', 'shield']];
 function navItems() { return NAV.filter(([k]) => (k !== 'admin' || S.me.role === 'admin') && (k === 'admin' || S.store)); }
 function go(p) { if (S.page === p) return; S.page = p; history.replaceState(null, '', '#' + p); loadPage().then(render); }
 async function loadPage() {
   try {
     if (S.page === 'products' && S.store) S.products = await api.products(S.store.id);
+    if (S.page === 'riders' && S.store) S.riders = await api.riders(S.store.id);
     if (S.page === 'admin') { [S.adminStores, S.members, S.adminOrders] = await Promise.all([api.allStores(), api.members(), api.orders(null, 30)]); }
   } catch (e) { toast(esc(errMsg(e)), 'err'); }
 }
@@ -280,6 +336,7 @@ function render() {
     <main><header class="top"><div style="flex:1"><h1>${esc(items.find(i => i[0] === S.page)?.[1] || '')}</h1>${S.store && S.page !== 'admin' ? `<div class="sname">${esc(S.store.name)}${S.store.locality ? ' · ' + esc(S.store.locality) : ''}</div>` : ''}</div>
       ${S.store && S.page !== 'admin' ? `<button class="openbox ${S.store.is_open ? 'on' : ''}" id="openT" aria-pressed="${S.store.is_open}"><span class="dot"></span><span class="lbl">${S.store.is_open ? 'Open for orders' : 'Closed'}</span><span class="shl">${S.store.is_open ? 'Open' : 'Closed'}</span><span class="sw ${S.store.is_open ? 'on' : ''}"></span></button>` : ''}
       <button class="ibtn" id="so2" title="Log out" aria-label="Log out" style="display:none">${ic('out', 18)}</button></header>
+      ${S.store && !S.store.is_active && S.page !== 'admin' ? `<div class="pg" style="padding-bottom:0"><div class="note" style="display:flex;gap:10px;align-items:center">${ic('shield', 18)}<span><b>Waiting for LocalMart approval.</b> Add your products and settings now — your shop appears in the customer app once approved.</span></div></div>` : ''}
       <div class="pg" id="page"></div></main>
     <nav class="bnav">${items.map(([k, l, i]) => `<a href="#${k}" class="${S.page === k ? 'on' : ''}" data-go="${k}">${ic(i, 22)}${l.split(' ')[0]}<span class="ct" data-ct="${k}" hidden></span></a>`).join('')}</nav>
   </div>`;
@@ -301,7 +358,7 @@ async function toggleOpen() {
 }
 function renderPage() {
   const el = $('#page'); if (!el) return;
-  ({orders: pageOrders, products: pageProducts, store: pageStore, admin: pageAdmin})[S.page](el);
+  ({orders: pageOrders, products: pageProducts, riders: pageRiders, store: pageStore, admin: pageAdmin})[S.page](el);
 }
 
 /* ---------------- orders ---------------- */
@@ -322,12 +379,18 @@ function pageOrders(el) {
   el.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openOrder(b.dataset.open));
   el.querySelectorAll('[data-next]').forEach(b => b.onclick = e => { e.stopPropagation(); advance(b.dataset.next, b); });
 }
+const riderName = id => { const r = S.riders.find(x => x.user_id === id); return r ? (r.full_name || r.email.split('@')[0]) : (id ? 'Delivery boy' : ''); };
+function riderTag(o) {
+  if (['accepted', 'packed', 'out_for_delivery'].includes(o.status))
+    return o.rider_id ? ` · <span style="color:var(--blu);font-weight:600">${esc(riderName(o.rider_id))}</span>` : (S.riders.length ? ' · <span style="color:var(--red);font-weight:600">No delivery boy</span>' : '');
+  return o.status === 'delivered' && o.rider_id ? ` · by ${esc(riderName(o.rider_id))}` : '';
+}
 function orderCard(o) {
   const n = NEXT[o.status], items = o.order_items.reduce((s, i) => s + i.qty, 0);
   return `<div class="card oc ${o.status === 'placed' ? 'new' : ''} ${S.freshIds.has(o.id) ? 'fresh' : ''}" data-open="${o.id}" role="button" tabindex="0">
     <div class="c1"><div class="no">#${o.order_no}</div><div class="tm">${clock(o.created_at)} · ${ago(o.created_at)}</div></div>
     <div><div class="who">${esc(o.address.full_name)} · <span class="muted" style="font-weight:500">${esc(o.address.locality)}</span></div>
-      <div class="meta">${items} item${items > 1 ? 's' : ''} · <b style="color:var(--ink)">${inr(o.grand_total)}</b> · Cash${o.note ? ' · has note' : ''}</div></div>
+      <div class="meta">${items} item${items > 1 ? 's' : ''} · <b style="color:var(--ink)">${inr(o.grand_total)}</b> · Cash${o.note ? ' · has note' : ''}${riderTag(o)}</div></div>
     <div class="act"><span class="pill s-${o.status}">${STATUS[o.status]}</span>${n ? `<button class="btn sm ${o.status === 'out_for_delivery' ? 'ok' : ''}" data-next="${o.id}">${n[1]}</button>` : ''}</div></div>`;
 }
 async function advance(oid, btn) {
@@ -347,6 +410,13 @@ function waText(o) {
   const a = o.address;
   return `*Order #${o.order_no}* — ${S.store.name}\n${o.order_items.map(i => `• ${i.qty} × ${i.name}${i.unit ? ' (' + i.unit + ')' : ''} = ${inr(i.line_total)}`).join('\n')}\nTotal: *${inr(o.grand_total)}* (cash on delivery)\n\n${a.full_name}, ${a.phone}\n${a.line1}${a.landmark ? ', near ' + a.landmark : ''}, ${a.locality}${o.note ? '\nNote: ' + o.note : ''}`;
 }
+function riderSection(o) {
+  if (o.status === 'cancelled') return '';
+  if (o.status === 'delivered') return o.rider_id ? `<div class="sec"><h4>Delivery</h4><div class="muted" style="font-size:14px">Delivered by <b style="color:var(--ink)">${esc(riderName(o.rider_id))}</b> · collected ${inr(o.cash_collected ?? o.grand_total)} · ${o.cash_settled ? '<span style="color:var(--ok);font-weight:600">cash received</span>' : '<span style="color:var(--amb);font-weight:600">cash with delivery boy</span>'}</div></div>` : '';
+  if (!S.riders.length) return `<div class="sec"><h4>Delivery boy</h4><div class="muted" style="font-size:14px">No delivery boys yet. <a href="#riders" data-gor>Add one</a> to assign orders and track cash.</div></div>`;
+  return `<div class="sec"><h4>Delivery boy</h4><select class="sel" id="rsel" aria-label="Delivery boy"><option value="">Not assigned</option>${S.riders.map(r => `<option value="${esc(r.user_id)}" ${o.rider_id === r.user_id ? 'selected' : ''}>${esc(r.full_name || r.email)}${r.phone ? ' · ' + esc(r.phone) : ''}</option>`).join('')}</select>
+    <div class="muted" style="font-size:12.5px;margin-top:6px">They see this order on their phone at mart.sbnapps.com/rider and mark it picked up and delivered.</div></div>`;
+}
 function overlayOrder() {
   const o = S.orders.find(x => x.id === S.overlay.id); if (!o) return '';
   const n = NEXT[o.status], a = o.address, step = FLOW.indexOf(o.status);
@@ -358,6 +428,7 @@ function overlayOrder() {
         <b>${esc(a.full_name)}</b><div class="muted" style="font-size:14px">${esc(a.line1)}${a.landmark ? ', near ' + esc(a.landmark) : ''}, ${esc(a.locality)}</div>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap"><a class="btn sm ghost" href="tel:+91${esc(String(a.phone).slice(-10))}">${ic('phone', 16)} ${esc(a.phone)}</a>
         <button class="btn sm ghost" id="cpa">${ic('copy', 16)} Copy address</button></div></div></div></div>
+      ${riderSection(o)}
       ${o.note ? `<div class="sec"><h4>Note from customer</h4><div class="note">${esc(o.note)}</div></div>` : ''}
       <div class="sec"><h4>${o.order_items.length} items to pack</h4>${o.order_items.map(i => `<div class="li"><span class="q">${i.qty}×</span>${thumb(i.image_url, i.name)}<div class="n">${esc(i.name)}<small>${esc(i.unit || '')} · ${inr(i.price)} each</small></div><b>${inr(i.line_total)}</b></div>`).join('')}</div>
       <div class="sec"><div class="bl"><span>Items total</span><span>${inr(o.items_total)}</span></div><div class="bl"><span>Delivery fee</span><span>${Number(o.delivery_fee) ? inr(o.delivery_fee) : 'Free'}</span></div>
@@ -375,14 +446,17 @@ function renderOverlay() {
   let host = $('#ov'); if (!host) { host = document.createElement('div'); host.id = 'ov'; document.body.appendChild(host); }
   if (!S.overlay) { host.innerHTML = ''; return; }
   const t = S.overlay.type;
-  host.innerHTML = t === 'order' ? overlayOrder() : t === 'product' ? overlayProduct() : t === 'import' ? overlayImport() : t === 'confirm' ? overlayConfirm() : t === 'newstore' ? overlayNewStore() : t === 'member' ? overlayMember() : '';
+  host.innerHTML = t === 'order' ? overlayOrder() : t === 'product' ? overlayProduct() : t === 'import' ? overlayImport() : t === 'confirm' ? overlayConfirm() : t === 'newstore' ? overlayNewStore() : t === 'member' ? overlayMember() : t === 'rider' ? overlayRider() : '';
   host.querySelectorAll('[data-close]').forEach(b => b.onclick = closeOverlay);
-  ({order: bindOrder, product: bindProduct, import: bindImport, confirm: bindConfirm, newstore: bindNewStore, member: bindMember})[t]?.(host);
+  ({order: bindOrder, product: bindProduct, import: bindImport, confirm: bindConfirm, newstore: bindNewStore, member: bindMember, rider: bindRider})[t]?.(host);
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.overlay) closeOverlay(); });
 function bindOrder() {
   const o = S.orders.find(x => x.id === S.overlay.id); if (!o) return;
   $('#nx') && ($('#nx').onclick = () => advance(o.id, $('#nx')));
+  $('#rsel') && ($('#rsel').onchange = async e => { const v = e.target.value || null;
+    try { await api.assignRider(o.id, v); o.rider_id = v; toast(v ? `#${o.order_no} assigned to ${riderName(v)}` : 'Delivery boy removed'); renderPage(); } catch (er) { toast(esc(errMsg(er)), 'err'); e.target.value = o.rider_id || ''; } });
+  document.querySelectorAll('[data-gor]').forEach(a => a.onclick = e => { e.preventDefault(); closeOverlay(); go('riders'); });
   $('#cpw').onclick = () => copy(waText(o), 'Order copied — paste it in WhatsApp for your delivery boy');
   $('#cpa').onclick = () => copy(`${o.address.full_name}, ${o.address.phone}\n${o.address.line1}${o.address.landmark ? ', near ' + o.address.landmark : ''}, ${o.address.locality}`, 'Address copied');
   $('#cx') && ($('#cx').onclick = () => confirmBox({title: `Cancel order #${o.order_no}?`, body: 'The customer will see it as cancelled. Any tracked stock goes back.', input: 'Reason (customer sees this)', ok: 'Cancel order', danger: true,
@@ -536,6 +610,53 @@ function bindImport() {
       catch (e) { toast(esc(errMsg(e)), 'err'); b.disabled = false; b.textContent = 'Try again'; }
     };
   }
+}
+
+/* ---------------- delivery boys ---------------- */
+const RIDER_URL = 'https://mart.sbnapps.com/rider/';
+function pageRiders(el) {
+  const cashOf = id => S.orders.filter(o => o.rider_id === id && o.status === 'delivered' && !o.cash_settled).reduce((s, o) => s + Number(o.cash_collected ?? o.grand_total), 0);
+  const today = id => S.orders.filter(o => o.rider_id === id && o.status === 'delivered' && isToday(o.delivered_at || o.created_at)).length;
+  const onWay = id => S.orders.filter(o => o.rider_id === id && ['accepted', 'packed', 'out_for_delivery'].includes(o.status)).length;
+  const totalCash = S.riders.reduce((s, r) => s + cashOf(r.user_id), 0);
+  const unassigned = S.orders.filter(o => ['accepted', 'packed'].includes(o.status) && !o.rider_id).length;
+  el.innerHTML = `<div class="stats"><div class="card stat hl"><small>Cash with delivery boys</small><b>${inr(totalCash)}</b></div>
+      <div class="card stat"><small>Delivery boys</small><b>${S.riders.length}</b></div>
+      <div class="card stat"><small>Deliveries today</small><b>${S.riders.reduce((s, r) => s + today(r.user_id), 0)}</b></div>
+      <div class="card stat"><small>Ready, not assigned</small><b style="${unassigned ? 'color:var(--red)' : ''}">${unassigned}</b></div></div>
+    <div class="bar"><h3 style="margin:0;font-size:17px">Your delivery boys</h3><span class="sp"></span><button class="btn ghost" id="cpr">${ic('copy', 18)} Copy rider link</button><button class="btn" id="addr">${ic('plus', 18)} Add delivery boy</button></div>
+    ${S.riders.length ? `<div class="olist">${S.riders.map(r => { const c = cashOf(r.user_id); return `<div class="card pcard">
+      <div class="th" style="background:hsl(${hue(r.email)} 55% 50%);border-radius:50%">${esc(initials(r.full_name || r.email))}</div>
+      <div class="x"><b>${esc(r.full_name || r.email.split('@')[0])}</b><small>${r.phone ? esc(r.phone) + ' · ' : ''}${esc(r.email)}</small>
+        <small style="display:block;margin-top:2px">${today(r.user_id)} delivered today · ${onWay(r.user_id)} on hand</small></div>
+      <div style="text-align:right"><div style="font-weight:800;font-size:17px;color:${c ? 'var(--amb)' : 'var(--ok)'}">${inr(c)}</div><div class="muted" style="font-size:12px">cash to collect</div>
+        <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px">${c ? `<button class="btn sm ok" data-set="${esc(r.user_id)}">Received ${inr(c)}</button>` : ''}
+        ${r.phone ? `<a class="btn sm ghost" href="tel:+91${esc(String(r.phone).slice(-10))}" aria-label="Call">${ic('phone', 15)}</a>` : ''}<button class="btn sm ghost" data-rm="${esc(r.user_id)}" aria-label="Remove">${ic('trash', 15)}</button></div></div></div>`; }).join('')}</div>`
+    : `<div class="card empty"><b>No delivery boys yet</b>Ask your delivery boy to open <b>mart.sbnapps.com/rider</b> on his phone and create an account, then add his email here.</div>`}
+    <div class="card panel mt"><h3>How it works</h3><ol style="margin:0 0 12px;padding-left:20px;color:#44403c;line-height:1.8">
+      <li>Delivery boy opens <b>mart.sbnapps.com/rider</b> on his phone → <b>Create account</b> (name, phone, email, password).</li>
+      <li>You tap <b>Add delivery boy</b> here and enter his email.</li>
+      <li>Open any accepted order → choose him under <b>Delivery boy</b>. He gets it instantly with a sound.</li>
+      <li>He taps <b>Picked up</b> and <b>Delivered</b>; the customer sees each step live.</li>
+      <li>When he hands over the cash, tap <b>Received</b> here.</li></ol></div>`;
+  $('#addr').onclick = () => { S.overlay = {type: 'rider'}; renderOverlay(); };
+  $('#cpr').onclick = () => copy(`LocalMart delivery app: ${RIDER_URL}\nCreate your account there, then send me your email.`, 'Link copied — send it to your delivery boy on WhatsApp');
+  el.querySelectorAll('[data-set]').forEach(b => b.onclick = () => { const r = S.riders.find(x => x.user_id === b.dataset.set);
+    confirmBox({title: `Cash received from ${r.full_name || r.email}?`, body: `This marks ${inr(cashOf(r.user_id))} from his delivered orders as handed over to you.`, ok: 'Yes, received',
+      run: async () => { const amt = await api.settle(S.store.id, r.user_id); S.orders.forEach(o => { if (o.rider_id === r.user_id && o.status === 'delivered') o.cash_settled = true; }); S.overlay = null; renderOverlay(); renderPage(); toast(`${inr(amt)} received from ${r.full_name || r.email}`); }}); });
+  el.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { const r = S.riders.find(x => x.user_id === b.dataset.rm);
+    confirmBox({title: `Remove ${r.full_name || r.email}?`, body: 'He will no longer see your orders. Orders already assigned to him stay assigned until you change them.', ok: 'Remove', danger: true,
+      run: async () => { await api.removeRider(S.store.id, r.user_id); S.riders = S.riders.filter(x => x.user_id !== r.user_id); S.overlay = null; renderOverlay(); renderPage(); toast('Delivery boy removed'); }}); });
+}
+function overlayRider() {
+  return `<div class="scrim" data-close></div><form class="modal sm" id="rf" role="dialog"><div class="dh"><h3>Add delivery boy</h3><button type="button" class="ibtn" data-close aria-label="Close">${ic('x')}</button></div>
+    <div class="db"><label class="f"><span>His LocalMart rider email</span><input class="in" name="email" type="email" required placeholder="name@gmail.com"><small>He must first create an account at mart.sbnapps.com/rider.</small></label></div>
+    <div class="df" style="grid-template-columns:1fr 1fr"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn">Add</button></div></form>`;
+}
+function bindRider() {
+  $('#rf').onsubmit = async e => { e.preventDefault(); const email = new FormData(e.target).get('email').trim();
+    try { await api.addRider(S.store.id, email); S.riders = await api.riders(S.store.id); S.overlay = null; renderOverlay(); renderPage(); toast(`${email} added as delivery boy`); }
+    catch (er) { toast(esc(errMsg(er)), 'err'); } };
 }
 
 /* ---------------- store settings ---------------- */
