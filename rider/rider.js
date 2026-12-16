@@ -20,7 +20,7 @@ const STATUS = {placed: 'New', accepted: 'Accepted', packed: 'Packed', out_for_d
 
 /* ---------- data ---------- */
 function supaApi() {
-  const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey);
+  const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, {db: {schema: CFG.schema || 'public'}});
   const q = async p => { const {data, error} = await p; if (error) throw error; return data; };
   return {
     async user() { return (await sb.auth.getSession()).data.session?.user || null; },
@@ -44,7 +44,7 @@ function supaApi() {
       .gte('created_at', new Date(Date.now() - 7 * 864e5).toISOString()).order('created_at', {ascending: false})),
     act: (id, action, cash) => q(sb.rpc('rider_update', {p_order_id: id, p_action: action, p_cash: cash ?? null})),
     subscribe(uid, cb) {
-      const ch = sb.channel('rider-' + uid).on('postgres_changes', {event: '*', schema: 'public', table: 'orders', filter: `rider_id=eq.${uid}`}, p => cb(p.eventType, p.new)).subscribe();
+      const ch = sb.channel('rider-' + uid).on('postgres_changes', {event: '*', schema: CFG.schema || 'public', table: 'orders', filter: `rider_id=eq.${uid}`}, p => cb(p.eventType, p.new)).subscribe();
       return () => sb.removeChannel(ch);
     }
   };

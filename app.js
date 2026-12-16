@@ -51,7 +51,7 @@ const TABS = [
 
 /* ---------------- data layer: Supabase ---------------- */
 function supaApi() {
-  const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey);
+  const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey, {db: {schema: CFG.schema || 'public'}});
   const q = async p => { const {data, error} = await p; if (error) throw error; return data; };
   return {
     async user() { return (await sb.auth.getSession()).data.session?.user || null; },
@@ -83,9 +83,9 @@ function supaApi() {
     async upload(sid, file) {
       const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
       const path = `${sid}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
-      const {error} = await sb.storage.from('product-images').upload(path, file, {contentType: file.type, cacheControl: '31536000'});
+      const {error} = await sb.storage.from(CFG.bucket || 'product-images').upload(path, file, {contentType: file.type, cacheControl: '31536000'});
       if (error) throw error;
-      return sb.storage.from('product-images').getPublicUrl(path).data.publicUrl;
+      return sb.storage.from(CFG.bucket || 'product-images').getPublicUrl(path).data.publicUrl;
     },
     orders(sid, days = 30) {
       let r = sb.from('orders').select('*, stores(name), order_items(*), order_events(status, created_at)')
@@ -98,7 +98,7 @@ function supaApi() {
     setStatus: (id, s) => q(sb.rpc('update_order_status', {p_order_id: id, p_status: s})),
     cancel: (id, reason) => q(sb.rpc('cancel_order', {p_order_id: id, p_reason: reason})),
     subscribe(sid, cb) {
-      const opt = {event: '*', schema: 'public', table: 'orders'};
+      const opt = {event: '*', schema: CFG.schema || 'public', table: 'orders'};
       if (sid) opt.filter = `store_id=eq.${sid}`;
       const ch = sb.channel('orders-' + (sid || 'all')).on('postgres_changes', opt, p => cb(p.eventType, p.new)).subscribe();
       return () => sb.removeChannel(ch);
